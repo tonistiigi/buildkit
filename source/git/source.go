@@ -1286,7 +1286,15 @@ func (gs *gitSourceHandler) checkout(ctx context.Context, repo *gitRepo, g sessi
 		if err := os.MkdirAll(checkoutDir, 0711); err != nil {
 			return nil, err
 		}
-		checkoutGit := git.New(gitutil.WithWorkTree(checkoutDir), gitutil.WithGitDir(checkoutDirGit))
+		checkoutGit := git.New(
+			gitutil.WithWorkTree(checkoutDir),
+			gitutil.WithGitDir(checkoutDirGit),
+			// This Git directory is included in the snapshot. Disable automatic
+			// maintenance here and in its submodules. Older Git uses gc.auto.
+			// https://git-scm.com/docs/git-config#Documentation/git-config.txt-maintenanceauto
+			// https://git-scm.com/docs/git-config#Documentation/git-config.txt-gcauto
+			gitutil.WithArgs("-c", "maintenance.auto=false", "-c", "gc.auto=0"),
+		)
 		args := []string{"-c", "init.defaultBranch=master", "init"}
 		if gs.sha256 {
 			args = append(args, "--object-format=sha256")
@@ -1374,6 +1382,7 @@ func (gs *gitSourceHandler) checkout(ctx context.Context, repo *gitRepo, g sessi
 			return nil, errors.Wrapf(err, "failed to remove FETCH_HEAD for remote %s", urlutil.RedactCredentials(gs.src.Remote))
 		}
 		gitDir = checkoutDirGit
+		git = checkoutGit
 	} else {
 		if subdir != "." {
 			cd, err = os.MkdirTemp(cd, "checkout")
@@ -1381,16 +1390,15 @@ func (gs *gitSourceHandler) checkout(ctx context.Context, repo *gitRepo, g sessi
 				return nil, errors.Wrapf(err, "failed to create temporary checkout dir")
 			}
 		}
-		checkoutGit := git.New(gitutil.WithWorkTree(cd), gitutil.WithGitDir(gitDir))
+		git = git.New(gitutil.WithWorkTree(cd), gitutil.WithGitDir(gitDir))
 		// check out the verified object, not the ref name; ^{tree} also
 		// keeps checkout from taking it as a branch name
-		_, err = checkoutGit.Run(ctx, "checkout", "--no-overlay", gs.cacheCommit+"^{tree}", "--", ".")
+		_, err = git.Run(ctx, "checkout", "--no-overlay", gs.cacheCommit+"^{tree}", "--", ".")
 		if err != nil {
 			return nil, errors.Wrapf(err, "failed to checkout remote %s", urlutil.RedactCredentials(gs.src.Remote))
 		}
 	}
 
-	git = git.New(gitutil.WithWorkTree(cd), gitutil.WithGitDir(gitDir))
 	if !gs.src.SkipSubmodules {
 		_, err = git.Run(ctx, "submodule", "update", "--init", "--recursive", "--depth=1")
 		if err != nil {
@@ -1721,6 +1729,9 @@ func (md cacheRefMetadata) clearGitRemote() error {
 
 func gitCLI(opts ...gitutil.Option) *gitutil.GitCLI {
 	opts = append([]gitutil.Option{
+		// Finish maintenance on the shared repository before releasing its mount.
+		// https://git-scm.com/docs/git-config#Documentation/git-config.txt-gcautoDetach
+		gitutil.WithArgs("-c", "gc.autoDetach=false"),
 		gitutil.WithExec(runWithStandardUmask),
 		gitutil.WithStreams(func(ctx context.Context) (stdout, stderr io.WriteCloser, flush func()) {
 			return logs.NewLogStreams(ctx, false)

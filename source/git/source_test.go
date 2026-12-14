@@ -44,6 +44,7 @@ import (
 	"github.com/moby/buildkit/util/progress/logs"
 	"github.com/moby/buildkit/util/winlayers"
 	"github.com/pkg/errors"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	bolt "go.etcd.io/bbolt"
 )
@@ -264,12 +265,20 @@ func testDebugCommands(t *testing.T, format string) {
 	}
 
 	t.Parallel()
+	for _, keepGitDir := range []bool{false, true} {
+		t.Run(fmt.Sprintf("keepGitDir=%t", keepGitDir), func(t *testing.T) {
+			testDebugCheckoutCommands(t, format, keepGitDir)
+		})
+	}
+}
+
+func testDebugCheckoutCommands(t *testing.T, format string, keepGitDir bool) {
 	ctx, logs := captureProgressLogs(t.Context(), t)
 
 	gs := setupGitSource(t, t.TempDir())
 	repo := setupGitRepo(t, format)
 
-	id := &GitIdentifier{Remote: repo.mainURL, Ref: "feature", KeepGitDir: true, DebugCommands: true}
+	id := &GitIdentifier{Remote: repo.mainURL, Ref: "feature", KeepGitDir: keepGitDir, DebugCommands: true}
 	g, err := gs.Resolve(ctx, id, nil, nil)
 	require.NoError(t, err)
 
@@ -279,9 +288,17 @@ func testDebugCommands(t *testing.T, format string) {
 
 	_ = mountRef(ctx, t, ref)
 
-	require.Eventually(t, func() bool {
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		out := logs.String()
-		return strings.Contains(out, "+ git ") && strings.Contains(out, " fetch ") && strings.Contains(out, " checkout ")
+		require.Contains(c, out, "+ git ")
+		require.Contains(c, out, " checkout ")
+		require.Contains(c, out, "-c gc.autoDetach=false fetch ")
+		if keepGitDir {
+			require.Contains(c, out, "-c maintenance.auto=false -c gc.auto=0 fetch ")
+			require.Contains(c, out, "-c maintenance.auto=false -c gc.auto=0 submodule update ")
+		} else {
+			require.Contains(c, out, "-c gc.autoDetach=false submodule update ")
+		}
 	}, 5*time.Second, 50*time.Millisecond)
 }
 

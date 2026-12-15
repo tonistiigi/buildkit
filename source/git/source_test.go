@@ -1,8 +1,10 @@
 package git
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -44,7 +46,6 @@ import (
 	"github.com/moby/buildkit/util/progress/logs"
 	"github.com/moby/buildkit/util/winlayers"
 	"github.com/pkg/errors"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	bolt "go.etcd.io/bbolt"
 )
@@ -265,20 +266,12 @@ func testDebugCommands(t *testing.T, format string) {
 	}
 
 	t.Parallel()
-	for _, keepGitDir := range []bool{false, true} {
-		t.Run(fmt.Sprintf("keepGitDir=%t", keepGitDir), func(t *testing.T) {
-			testDebugCheckoutCommands(t, format, keepGitDir)
-		})
-	}
-}
-
-func testDebugCheckoutCommands(t *testing.T, format string, keepGitDir bool) {
 	ctx, logs := captureProgressLogs(t.Context(), t)
 
 	gs := setupGitSource(t, t.TempDir())
 	repo := setupGitRepo(t, format)
 
-	id := &GitIdentifier{Remote: repo.mainURL, Ref: "feature", KeepGitDir: keepGitDir, DebugCommands: true}
+	id := &GitIdentifier{Remote: repo.mainURL, Ref: "feature", KeepGitDir: true, DebugCommands: true}
 	g, err := gs.Resolve(ctx, id, nil, nil)
 	require.NoError(t, err)
 
@@ -288,18 +281,75 @@ func testDebugCheckoutCommands(t *testing.T, format string, keepGitDir bool) {
 
 	_ = mountRef(ctx, t, ref)
 
-	require.EventuallyWithT(t, func(c *assert.CollectT) {
+	require.Eventually(t, func() bool {
 		out := logs.String()
-		require.Contains(c, out, "+ git ")
-		require.Contains(c, out, " checkout ")
-		require.Contains(c, out, "-c gc.autoDetach=false fetch ")
-		if keepGitDir {
-			require.Contains(c, out, "-c maintenance.auto=false -c gc.auto=0 fetch ")
-			require.Contains(c, out, "-c maintenance.auto=false -c gc.auto=0 submodule update ")
-		} else {
-			require.Contains(c, out, "-c gc.autoDetach=false submodule update ")
-		}
+		return strings.Contains(out, "+ git ") && strings.Contains(out, " fetch ") && strings.Contains(out, " checkout ")
 	}, 5*time.Second, 50*time.Millisecond)
+}
+
+func TestMaintenanceNoDetachSHA1(t *testing.T) {
+	testMaintenanceNoDetach(t, "sha1")
+}
+
+func TestMaintenanceNoDetachSHA256(t *testing.T) {
+	testMaintenanceNoDetach(t, "sha256")
+}
+
+// testMaintenanceNoDetach checks that automatic maintenance started by Git
+// commands runs in the foreground, so it can not keep writing to a snapshot
+// after the command returns. Not parallel: it puts a tracing git wrapper
+// first in PATH.
+func testMaintenanceNoDetach(t *testing.T, format string) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Depends on unimplemented containerd bind-mount support on Windows")
+	}
+
+	for _, keepGitDir := range []bool{false, true} {
+		t.Run(fmt.Sprintf("keepGitDir=%t", keepGitDir), func(t *testing.T) {
+			ctx := logProgressStreams(t.Context(), t)
+
+			gs := setupGitSource(t, t.TempDir())
+			repo := setupGitRepo(t, format)
+
+			gitPath, err := exec.LookPath("git")
+			require.NoError(t, err)
+			tracePath := filepath.Join(t.TempDir(), "trace.json")
+			binDir := t.TempDir()
+			wrapper := fmt.Sprintf("#!/bin/sh\nGIT_TRACE2_EVENT='%s' exec '%s' \"$@\"\n", tracePath, gitPath)
+			require.NoError(t, os.WriteFile(filepath.Join(binDir, "git"), []byte(wrapper), 0700)) //nolint:gosec // the wrapper must be executable
+			t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			id := &GitIdentifier{Remote: repo.mainURL, Ref: "feature", KeepGitDir: keepGitDir}
+			g, err := gs.Resolve(ctx, id, nil, nil)
+			require.NoError(t, err)
+
+			ref, err := g.Snapshot(ctx, nil)
+			require.NoError(t, err)
+			defer ref.Release(t.Context())
+
+			f, err := os.Open(tracePath)
+			require.NoError(t, err)
+			defer f.Close()
+
+			var runs int
+			scanner := bufio.NewScanner(f)
+			for scanner.Scan() {
+				var ev struct {
+					Event string   `json:"event"`
+					Argv  []string `json:"argv"`
+				}
+				require.NoError(t, json.Unmarshal(scanner.Bytes(), &ev))
+				if ev.Event != "start" || len(ev.Argv) < 3 || ev.Argv[1] != "maintenance" || ev.Argv[2] != "run" {
+					continue
+				}
+				runs++
+				require.NotContains(t, ev.Argv, "--detach")
+			}
+			require.NoError(t, scanner.Err())
+			// fetch and the submodule clone start auto maintenance
+			require.NotZero(t, runs)
+		})
+	}
 }
 
 func mountRef(ctx context.Context, t *testing.T, ref cache.ImmutableRef) string {
